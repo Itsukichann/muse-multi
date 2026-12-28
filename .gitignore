@@ -20,3 +20,5 @@ keystore.properties
 # Compiled binaries (distributed via GitHub Releases)
 *.apk
 *.aab
+
+*.p12
