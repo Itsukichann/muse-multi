@@ -1,4 +1,14 @@
 package com.museai.container.ui
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.rounded.ArrowForward
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Email
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.Menu
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Search
 
 import android.content.Context
 import android.view.ViewGroup
@@ -29,16 +39,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.ChatBubbleOutline
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.DragIndicator
-import androidx.compose.material.icons.rounded.MoreHoriz
-import androidx.compose.material.icons.rounded.QueryStats
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Search
-import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -47,6 +49,7 @@ import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -71,6 +74,7 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.museai.container.MuseWebViewError
 import kotlin.math.roundToInt
 
 private const val FLOATING_PREFS = "muse_floating_bar_prefs"
@@ -89,7 +93,11 @@ fun WebViewWorkspaceScreen(
     onSwitchAccount: (MuseAccount) -> Unit,
     onSyncUsage: (WebView) -> Unit,
     onWebAction: (String) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pageError: MuseWebViewError? = null,
+    onRetryPage: (() -> Unit)? = null,
+    onDismissPageError: (() -> Unit)? = null,
+    onWebViewReleased: (WebView) -> Unit = {}
 ) {
     val context = LocalContext.current
     val prefs = remember(context) {
@@ -104,6 +112,11 @@ fun WebViewWorkspaceScreen(
     val latestOnSwitchAccount by rememberUpdatedState(onSwitchAccount)
     val latestOnSyncUsage by rememberUpdatedState(onSyncUsage)
     val latestOnWebAction by rememberUpdatedState(onWebAction)
+    val latestOnRetryPage by rememberUpdatedState(onRetryPage)
+    val latestOnDismissPageError by rememberUpdatedState(onDismissPageError)
+    val latestOnWebViewReleased by rememberUpdatedState(onWebViewReleased)
+    var pageErrorDismissed by remember(activeAccount.id, pageError) { mutableStateOf(false) }
+    val visiblePageError = pageError?.takeUnless { pageErrorDismissed }
 
     var xFraction by remember {
         mutableFloatStateOf(prefs.getFloat(KEY_X_FRACTION, DEFAULT_X_FRACTION).coerceIn(0f, 1f))
@@ -142,18 +155,41 @@ fun WebViewWorkspaceScreen(
                     }
                 },
                 update = { webView ->
-                    currentWebView = webView
-                    webView.resumeTimers()
-                    webView.onResume()
+                    if (currentWebView !== webView) {
+                        currentWebView = webView
+                    }
                 },
                 onRelease = { webView ->
+                    latestOnWebViewReleased(webView)
                     webView.onPause()
                     (webView.parent as? ViewGroup)?.removeView(webView)
                 }
             )
         }
 
-        if (loadProgress in 1..99) {
+        if (visiblePageError != null) {
+            PageErrorOverlay(
+                error = visiblePageError,
+                onRetry = {
+                    pageErrorDismissed = true
+                    loadProgress = 0
+                    val retry = latestOnRetryPage
+                    if (retry != null) {
+                        retry()
+                    } else {
+                        currentWebView?.reload()
+                    }
+                },
+                onDismiss = {
+                    pageErrorDismissed = true
+                    loadProgress = 100
+                    latestOnDismissPageError?.invoke()
+                },
+                modifier = Modifier.align(Alignment.Center)
+            )
+        }
+
+        if (loadProgress in 1..99 && visiblePageError == null) {
             LinearProgressIndicator(
                 progress = { loadProgress / 100f },
                 modifier = Modifier
@@ -242,6 +278,82 @@ fun WebViewWorkspaceScreen(
 }
 
 @Composable
+private fun PageErrorOverlay(
+    error: MuseWebViewError,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        shape = RoundedCornerShape(20.dp),
+        color = MuseColors.SurfaceElevated,
+        border = BorderStroke(1.dp, MuseColors.WorkspaceBorder),
+        shadowElevation = 10.dp,
+        modifier = modifier
+            .padding(horizontal = 24.dp)
+            .widthIn(max = 420.dp)
+    ) {
+        Column(
+            modifier = Modifier.padding(20.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Text(
+                text = "Halaman gagal dimuat",
+                style = MaterialTheme.typography.titleMedium,
+                color = MuseColors.WorkspaceTextPrimary
+            )
+            Text(
+                text = error.description,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MuseColors.WorkspaceTextSecondary
+            )
+            val detail = listOfNotNull(
+                error.httpStatusCode?.let { "HTTP $it" },
+                error.errorCode?.let { "Kode error $it" },
+                error.url?.takeIf { it.isNotBlank() }
+            ).joinToString(" • ")
+            if (detail.isNotBlank()) {
+                Text(
+                    text = detail,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MuseColors.WorkspaceTextMuted,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.End,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                TextButton(onClick = onDismiss) {
+                    Text(
+                        text = "Tutup",
+                        color = MuseColors.WorkspaceTextSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Button(
+                    onClick = onRetry,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MuseColors.MintPrimary,
+                        contentColor = MuseColors.InkOnMint
+                    )
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(text = "Coba lagi")
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun CollapsedProfilePill(
     account: MuseAccount,
     onExpand: () -> Unit,
@@ -298,7 +410,7 @@ private fun CollapsedProfilePill(
             horizontalArrangement = Arrangement.spacedBy(6.dp)
         ) {
             Icon(
-                imageVector = Icons.Rounded.DragIndicator,
+                imageVector = Icons.Rounded.Menu,
                 contentDescription = "Geser tombol akun",
                 tint = MuseColors.WorkspaceTextMuted,
                 modifier = Modifier.size(14.dp)
@@ -364,7 +476,7 @@ private fun ExpandedQuickBar(
                 horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.DragIndicator,
+                    imageVector = Icons.Rounded.Menu,
                     contentDescription = "Geser panel akun",
                     tint = MuseColors.WorkspaceTextMuted,
                     modifier = Modifier
@@ -372,120 +484,120 @@ private fun ExpandedQuickBar(
                         .size(16.dp)
                 )
 
-            IconButton(
-                onClick = onBackToAccounts,
-                modifier = Modifier.size(38.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
-                    contentDescription = "Kembali ke daftar akun",
-                    tint = MuseColors.WorkspaceTextPrimary
-                )
-            }
-
-            Column(
-                modifier = Modifier
-                    .padding(horizontal = 4.dp)
-                    .widthIn(max = 110.dp),
-                verticalArrangement = Arrangement.spacedBy(1.dp)
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(7.dp)
-                            .clip(CircleShape)
-                            .background(activeAccount.accentColor)
-                    )
-                    Text(
-                        text = activeAccount.label,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = MuseColors.WorkspaceTextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Text(
-                    text = "muse.ai",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MuseColors.WorkspaceTextSecondary
-                )
-            }
-
-            Box {
                 IconButton(
-                    onClick = { onToggleSwitcherMenu(true) },
+                    onClick = onBackToAccounts,
                     modifier = Modifier.size(38.dp)
                 ) {
                     Icon(
-                        imageVector = Icons.Rounded.SwapHoriz,
-                        contentDescription = "Pindah akun cepat",
-                        tint = MuseColors.Yellow
+                        imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+                        contentDescription = "Kembali ke daftar akun",
+                        tint = MuseColors.WorkspaceTextPrimary
                     )
                 }
 
-                DropdownMenu(
-                    expanded = switcherMenuExpanded,
-                    onDismissRequest = { onToggleSwitcherMenu(false) },
-                    containerColor = MuseColors.SurfaceElevated
+                Column(
+                    modifier = Modifier
+                        .padding(horizontal = 4.dp)
+                        .widthIn(max = 110.dp),
+                    verticalArrangement = Arrangement.spacedBy(1.dp)
                 ) {
-                    allAccounts.forEach { account ->
-                        val isCurrent = account.id == activeAccount.id
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    text = if (isCurrent) "${account.label} (Aktif)" else account.label,
-                                    color = if (isCurrent) MuseColors.Yellow else MuseColors.WorkspaceTextPrimary
-                                )
-                            },
-                            leadingIcon = {
-                                Box(
-                                    modifier = Modifier
-                                        .size(10.dp)
-                                        .clip(CircleShape)
-                                        .background(account.accentColor)
-                                )
-                            },
-                            onClick = { onSwitchAccount(account) }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(7.dp)
+                                .clip(CircleShape)
+                                .background(activeAccount.accentColor)
+                        )
+                        Text(
+                            text = activeAccount.label,
+                            style = MaterialTheme.typography.labelLarge,
+                            color = MuseColors.WorkspaceTextPrimary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Text(
+                        text = "muse.ai",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MuseColors.WorkspaceTextSecondary
+                    )
                 }
-            }
 
-            IconButton(
-                onClick = onSyncUsage,
-                modifier = Modifier.size(38.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.QueryStats,
-                    contentDescription = "Sinkronkan kuota Muse",
-                    tint = MuseColors.MintPrimary
-                )
-            }
+                Box {
+                    IconButton(
+                        onClick = { onToggleSwitcherMenu(true) },
+                        modifier = Modifier.size(38.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.ArrowForward,
+                            contentDescription = "Pindah akun cepat",
+                            tint = MuseColors.Yellow
+                        )
+                    }
 
-            IconButton(
-                onClick = onReload,
-                modifier = Modifier.size(38.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Refresh,
-                    contentDescription = "Muat ulang halaman",
-                    tint = MuseColors.WorkspaceTextPrimary
-                )
-            }
+                    DropdownMenu(
+                        expanded = switcherMenuExpanded,
+                        onDismissRequest = { onToggleSwitcherMenu(false) },
+                        containerColor = MuseColors.SurfaceElevated
+                    ) {
+                        allAccounts.forEach { account ->
+                            val isCurrent = account.id == activeAccount.id
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        text = if (isCurrent) "${account.label} (Aktif)" else account.label,
+                                        color = if (isCurrent) MuseColors.Yellow else MuseColors.WorkspaceTextPrimary
+                                    )
+                                },
+                                leadingIcon = {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(10.dp)
+                                            .clip(CircleShape)
+                                            .background(account.accentColor)
+                                    )
+                                },
+                                onClick = { onSwitchAccount(account) }
+                            )
+                        }
+                    }
+                }
 
-            IconButton(
-                onClick = onCollapse,
-                modifier = Modifier.size(38.dp)
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.Close,
-                    contentDescription = "Lipat quick-bar",
-                    tint = MuseColors.WorkspaceTextSecondary
-                )
-            }
+                IconButton(
+                    onClick = onSyncUsage,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Info,
+                        contentDescription = "Sinkronkan kuota Muse",
+                        tint = MuseColors.MintPrimary
+                    )
+                }
+
+                IconButton(
+                    onClick = onReload,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = "Muat ulang halaman",
+                        tint = MuseColors.WorkspaceTextPrimary
+                    )
+                }
+
+                IconButton(
+                    onClick = onCollapse,
+                    modifier = Modifier.size(38.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Close,
+                        contentDescription = "Lipat quick-bar",
+                        tint = MuseColors.WorkspaceTextSecondary
+                    )
+                }
             }
 
             Row(
@@ -496,7 +608,7 @@ private fun ExpandedQuickBar(
             ) {
                 WebShortcutChip(
                     label = "Chats",
-                    icon = Icons.Rounded.ChatBubbleOutline,
+                    icon = Icons.Rounded.Email,
                     onClick = { onWebAction("hatch-chat-switcher-trigger") },
                     modifier = Modifier.weight(1f)
                 )
@@ -508,7 +620,7 @@ private fun ExpandedQuickBar(
                 )
                 WebShortcutChip(
                     label = "Settings",
-                    icon = Icons.Rounded.MoreHoriz,
+                    icon = Icons.Rounded.MoreVert,
                     onClick = { onWebAction("hatch-dock-more") },
                     modifier = Modifier.weight(1f)
                 )

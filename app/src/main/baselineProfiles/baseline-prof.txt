@@ -1,0 +1,24 @@
+# Manual Baseline Profile (human-readable ART profile format).
+# Hand-authored from the known cold-start path because no device /
+# Macrobenchmark generator is available; regenerate with a baselineprofile
+# module when a device is available and replace this file.
+# H = hot, S = startup, P = post-startup. Class-only lines load the class
+# early. Only classes/methods verified to exist in the source are listed;
+# Compose library rules are merged from the Compose AARs automatically.
+HSPLcom/museai/container/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/museai/container/AccountRepository;->loadAccounts()Ljava/util/List;
+HSPLcom/museai/container/AccountRepository;->loadRecentDailyActivity(I)Ljava/util/List;
+HSPLcom/museai/container/MuseNotificationHelper;->ensureChannels(Landroid/content/Context;)V
+Lcom/museai/container/MainActivity;
+Lcom/museai/container/AccountRepository;
+Lcom/museai/container/MuseWebViewManager;
+Lcom/museai/container/MuseNotificationHelper;
+Lcom/museai/container/TelemetryCollector;
+Lcom/museai/container/ui/MuseColors;
+Lcom/museai/container/ui/ThemeKt;
+Lcom/museai/container/ui/AccountSwitcherScreenKt;
+Lcom/museai/container/ui/MuseAccount;
+Lcom/museai/container/ui/MuseUsageQuota;
+Lcom/museai/container/ui/HomeTab;
+Lcom/museai/container/ui/AccountStatus;
+Lcom/museai/container/ui/AccountFilter;

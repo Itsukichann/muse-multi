@@ -1,4 +1,9 @@
 package com.museai.container.ui
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Home
+import androidx.compose.material.icons.rounded.List
+import androidx.compose.material.icons.rounded.Place
+import androidx.compose.material.icons.rounded.Settings
 
 import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animateFloatAsState
@@ -24,11 +29,6 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.Language
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Storage
-import androidx.compose.material.icons.rounded.Web
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -676,7 +676,7 @@ private fun TelemetryKpiGrid(
         ) {
             val heapRatio = (telemetry.appHeapUsedMb.toFloat() / telemetry.appHeapMaxMb.coerceAtLeast(1)).coerceIn(0.06f, 1f)
             TelemetryTile(
-                icon = Icons.Rounded.Memory,
+                icon = Icons.Rounded.Settings,
                 title = "MEMORI & HEAP",
                 mainValue = "${telemetry.appHeapUsedMb}/${telemetry.appHeapMaxMb} MB",
                 subValue = String.format(
@@ -696,7 +696,7 @@ private fun TelemetryKpiGrid(
 
             val storageRatio = (telemetry.profileStorageBytes.toFloat() / (256f * 1024f * 1024f)).coerceIn(0.08f, 1f)
             TelemetryTile(
-                icon = Icons.Rounded.Storage,
+                icon = Icons.Rounded.List,
                 title = "DATA PROFIL",
                 mainValue = formatBytes(telemetry.profileStorageBytes),
                 subValue = String.format(Locale.US, "Bebas %.1f GB", telemetry.deviceFreeGb),
@@ -715,7 +715,7 @@ private fun TelemetryKpiGrid(
         ) {
             val shortVersion = telemetry.webViewVersion.split(".").take(2).joinToString(".")
             TelemetryTile(
-                icon = Icons.Rounded.Web,
+                icon = Icons.Rounded.Home,
                 title = "ENGINE WEBVIEW",
                 mainValue = "v$shortVersion",
                 subValue = if (telemetry.multiProfileSupported) {
@@ -750,7 +750,7 @@ private fun TelemetryKpiGrid(
             }
 
             TelemetryTile(
-                icon = Icons.Rounded.Language,
+                icon = Icons.Rounded.Place,
                 title = "PROBE MUSE.AI",
                 mainValue = probeLabel,
                 subValue = when {

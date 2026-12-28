@@ -72,7 +72,9 @@ class MainActivity : ComponentActivity() {
     private var cookieAccountIds by mutableStateOf<Set<String>>(emptySet())
     private var warmAccountIds by mutableStateOf<Set<String>>(emptySet())
     private var webViewRenderEpoch by mutableIntStateOf(0)
+    private var pageError by mutableStateOf<MuseWebViewError?>(null)
     private var sessionStartElapsedMs: Long = 0L
+    private var lastNetworkProbeElapsedMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -104,7 +106,11 @@ class MainActivity : ComponentActivity() {
                     configureSystemBars(isHome = activeAccountId == null)
                     if (activeAccountId == null) {
                         val isTelemetryTab = selectedHomeTab != HomeTab.ACCOUNTS
-                        refreshTelemetry(probeNetwork = telemetry.museOnline == null, checkCookies = true)
+                        refreshTelemetry(
+                            probeNetwork = telemetry.museOnline == null,
+                            checkCookies = true,
+                            forceProfileSizeRefresh = isTelemetryTab
+                        )
                         if (isTelemetryTab) {
                             while (activeAccountId == null && selectedHomeTab != HomeTab.ACCOUNTS) {
                                 delay(5000L)
@@ -125,7 +131,14 @@ class MainActivity : ComponentActivity() {
                         cookieAccountIds = cookieAccountIds,
                         onHomeTabSelected = { selectedHomeTab = it },
                         onFilterSelected = { selectedFilter = it },
-                        onRefreshTelemetry = { refreshTelemetry(probeNetwork = true, checkCookies = true) },
+                        onRefreshTelemetry = {
+                            refreshTelemetry(
+                                probeNetwork = true,
+                                checkCookies = true,
+                                forceProbe = true,
+                                forceProfileSizeRefresh = true
+                            )
+                        },
                         onOpenAccount = { target -> openAccount(target) },
                         onAddAccountClick = { showAddSheet = true },
                         onRenameAccount = { target, newLabel -> renameAccount(target, newLabel) },
@@ -200,7 +213,8 @@ class MainActivity : ComponentActivity() {
                                         webViewRenderEpoch++
                                     }
                                 },
-                                onShowFileChooser = ::launchFileChooser
+                                onShowFileChooser = ::launchFileChooser,
+                                onPageError = { pageError = it }
                             ).also {
                                 warmAccountIds = webViewManager.warmAccountIds
                             }
@@ -212,7 +226,11 @@ class MainActivity : ComponentActivity() {
                         },
                         onWebAction = { testId ->
                             webViewManager.triggerWebAction(activeAccount.id, testId)
-                        }
+                        },
+                        pageError = pageError?.takeIf { it.accountId == activeAccount.id },
+                        onRetryPage = { webViewManager.retryPage(activeAccount.id) },
+                        onDismissPageError = { pageError = null },
+                        onWebViewReleased = { webViewManager.pauseWebView(it) }
                     )
                 }
             }
@@ -234,12 +252,26 @@ class MainActivity : ComponentActivity() {
 
     override fun onPause() {
         flushActiveSessionDuration()
+        if (::accountRepository.isInitialized) {
+            accountRepository.flushPendingSave()
+        }
         webViewManager.flushAllCookies()
         webViewManager.pauseAllWebViews()
         super.onPause()
     }
 
-    private fun refreshTelemetry(probeNetwork: Boolean, checkCookies: Boolean = true) {
+    private fun refreshTelemetry(
+        probeNetwork: Boolean,
+        checkCookies: Boolean = true,
+        forceProbe: Boolean = false,
+        forceProfileSizeRefresh: Boolean = false
+    ) {
+        val nowMs = SystemClock.elapsedRealtime()
+        val shouldProbe = probeNetwork && (forceProbe || telemetry.museOnline == null ||
+            nowMs - lastNetworkProbeElapsedMs >= NETWORK_PROBE_MIN_INTERVAL_MS)
+        if (shouldProbe) {
+            lastNetworkProbeElapsedMs = nowMs
+        }
         lifecycleScope.launch {
             warmAccountIds = webViewManager.warmAccountIds
             val detectedCookies = if (checkCookies) {
@@ -258,12 +290,13 @@ class MainActivity : ComponentActivity() {
                     multiProfileSupported = webViewManager.isMultiProfileSupported,
                     warmWebViewCount = webViewManager.warmCount,
                     cookieProfileCount = detectedCookies.size,
-                    previous = telemetry
+                    previous = telemetry,
+                    forceProfileSizeRefresh = forceProfileSizeRefresh
                 )
             }
-            telemetry = if (probeNetwork) snapshot.copy(isProbing = true) else snapshot
+            telemetry = if (shouldProbe) snapshot.copy(isProbing = true) else snapshot
 
-            if (probeNetwork) {
+            if (shouldProbe) {
                 telemetry = telemetryCollector.probeMuseEndpoint(telemetry)
             }
         }
@@ -437,11 +470,13 @@ class MainActivity : ComponentActivity() {
             previous.additionalLeftText != normalized.additionalLeftText ||
             previous.additionalPermanent != normalized.additionalPermanent
 
-        val updated = accounts.map { item ->
-            if (item.id == accountId) item.copy(usageQuota = normalized) else item
+        if (valuesChanged) {
+            val updated = accounts.map { item ->
+                if (item.id == accountId) item.copy(usageQuota = normalized) else item
+            }
+            accounts = updated
+            accountRepository.saveAccountsDebounced(updated)
         }
-        accounts = updated
-        accountRepository.saveAccounts(updated)
 
         if (showToast) {
             val parts = buildList {
@@ -543,16 +578,26 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun updateAccountField(accountId: String, transform: (MuseAccount) -> MuseAccount) {
-        val updated = accounts.map { if (it.id == accountId) transform(it) else it }
+        val current = accounts.firstOrNull { it.id == accountId } ?: return
+        val changed = transform(current)
+        if (changed == current) return
+        val updated = accounts.map { if (it.id == accountId) changed else it }
         accounts = updated
-        accountRepository.saveAccounts(updated)
+        accountRepository.saveAccountsDebounced(updated)
     }
 
     override fun onDestroy() {
         flushActiveSessionDuration()
+        if (::accountRepository.isInitialized) {
+            accountRepository.flushPendingSave()
+        }
         pendingFileCallback?.onReceiveValue(null)
         pendingFileCallback = null
         webViewManager.destroyAll()
         super.onDestroy()
+    }
+
+    private companion object {
+        const val NETWORK_PROBE_MIN_INTERVAL_MS = 60_000L
     }
 }

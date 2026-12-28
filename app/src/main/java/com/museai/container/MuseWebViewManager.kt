@@ -2,10 +2,17 @@ package com.museai.container
 
 import android.annotation.SuppressLint
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.graphics.Bitmap
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
+import android.provider.MediaStore
+import android.util.Base64
 import android.view.View
 import android.view.ViewGroup
 import android.webkit.CookieManager
@@ -14,7 +21,9 @@ import android.webkit.RenderProcessGoneDetail
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
@@ -25,10 +34,38 @@ import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import com.museai.container.ui.MuseAccount
 import com.museai.container.ui.MuseUsageQuota
+import java.io.File
+import java.io.OutputStream
+import java.net.URLDecoder
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.Executors
 import org.json.JSONObject
+
+data class MuseWebViewError(
+    val accountId: String,
+    val url: String?,
+    val errorCode: Int?,
+    val description: String,
+    val httpStatusCode: Int? = null,
+    val occurredAtEpochMs: Long = System.currentTimeMillis()
+)
 
 class MuseWebViewManager {
     private val cachedWebViews = LinkedHashMap<String, WebView>(4, 0.75f, true)
+    private var appContext: Context? = null
+    private var activeAccountId: String? = null
+    private val pendingPaintNudge = mutableSetOf<String>()
+    private val pageErrorCallbacks = mutableMapOf<String, (MuseWebViewError?) -> Unit>()
+    private val downloadExecutor = Executors.newSingleThreadExecutor()
+    private val pendingDownloads = mutableMapOf<String, PendingDownload>()
+    private val mainHandler = Handler(Looper.getMainLooper())
+
+    var maxWarmWebViews: Int = DEFAULT_MAX_WARM_WEBVIEWS
+        private set
+
     private val progressCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val usageCallbacks = mutableMapOf<String, (MuseUsageQuota, Boolean) -> Unit>()
     private val syncFailedCallbacks = mutableMapOf<String, () -> Unit>()
@@ -38,6 +75,58 @@ class MuseWebViewManager {
     private val incomingMessageCallbacks = mutableMapOf<String, (String) -> Unit>()
     private val approvalsCallbacks = mutableMapOf<String, (Int) -> Unit>()
     private val scheduledTasksCallbacks = mutableMapOf<String, (List<String>) -> Unit>()
+
+    fun getMaxWarmWebViews(context: Context): Int {
+        loadWarmPreference(context)
+        return maxWarmWebViews
+    }
+
+    fun setMaxWarmWebViews(context: Context, value: Int) {
+        appContext = context.applicationContext
+        maxWarmWebViews = value.coerceIn(1, 3)
+        context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putInt(KEY_WARM_WEBVIEWS, maxWarmWebViews)
+            .apply()
+        trimWarmWebViews(exceptId = activeAccountId)
+    }
+
+    fun setMaxWarmWebViews(value: Int) {
+        val context = appContext
+        if (context != null) {
+            setMaxWarmWebViews(context, value)
+        } else {
+            maxWarmWebViews = value.coerceIn(1, 3)
+            trimWarmWebViews(exceptId = activeAccountId)
+        }
+    }
+
+    fun setPageErrorCallback(
+        accountId: String,
+        onPageError: ((MuseWebViewError?) -> Unit)?
+    ) {
+        if (onPageError == null) {
+            pageErrorCallbacks.remove(accountId)
+        } else {
+            pageErrorCallbacks[accountId] = onPageError
+        }
+    }
+
+    fun retryPage(accountId: String): Boolean {
+        val webView = cachedWebViews[accountId] ?: return false
+        pageErrorCallbacks[accountId]?.invoke(null)
+        webView.post { webView.reload() }
+        return true
+    }
+
+    private fun loadWarmPreference(context: Context) {
+        appContext = context.applicationContext
+        maxWarmWebViews = context.applicationContext
+            .getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+            .getInt(KEY_WARM_WEBVIEWS, DEFAULT_MAX_WARM_WEBVIEWS)
+            .coerceIn(1, 3)
+    }
 
     fun setAccountEventCallbacks(
         accountId: String,
@@ -99,19 +188,27 @@ class MuseWebViewManager {
         onShowFileChooser: (
             filePathCallback: ValueCallback<Array<Uri>>,
             fileChooserParams: WebChromeClient.FileChooserParams
-        ) -> Boolean
+        ) -> Boolean,
+        onPageError: ((MuseWebViewError?) -> Unit)? = null
     ): WebView {
+        loadWarmPreference(context)
+        activeAccountId = account.id
         progressCallbacks[account.id] = onProgressChanged
         usageCallbacks[account.id] = onUsageCaptured
         syncFailedCallbacks[account.id] = onUsageSyncFailed
         rendererGoneCallbacks[account.id] = onRendererGone
+        if (onPageError != null) {
+            pageErrorCallbacks[account.id] = onPageError
+        }
         pauseOtherWebViews(exceptId = account.id)
 
         cachedWebViews[account.id]?.let { existing ->
+            trimWarmWebViews(exceptId = account.id)
             (existing.parent as? ViewGroup)?.removeView(existing)
             existing.post {
                 existing.resumeTimers()
                 existing.onResume()
+                setObserverActive(existing, true)
                 existing.requestLayout()
                 existing.invalidate()
                 if (existing.url.isNullOrBlank() || existing.url == "about:blank") {
@@ -123,14 +220,13 @@ class MuseWebViewManager {
             return existing
         }
 
-        evictOldestWarmIfNeeded(exceptId = account.id)
+        trimWarmWebViews(exceptId = account.id, reserveSlotForNew = true)
 
         if (isMultiProfileSupported) {
             ProfileStore.getInstance().getOrCreateProfile(account.id)
         }
 
         val webView = WebView(context).apply {
-            // Assign isolated profile immediately before touching WebSettings or navigation
             configureIsolatedProfile(this, account.id)
 
             layoutParams = ViewGroup.LayoutParams(
@@ -145,11 +241,15 @@ class MuseWebViewManager {
             addOnAttachStateChangeListener(object : View.OnAttachStateChangeListener {
                 override fun onViewAttachedToWindow(v: View) {
                     val wv = v as? WebView ?: return
-                    nudgeWebViewPaint(wv)
+                    if (pendingPaintNudge.remove(account.id)) {
+                        nudgeWebViewPaint(wv)
+                    }
                 }
 
                 override fun onViewDetachedFromWindow(v: View) {
-                    (v as? WebView)?.onPause()
+                    val wv = v as? WebView ?: return
+                    setObserverActive(wv, false)
+                    wv.onPause()
                 }
             })
 
@@ -181,16 +281,84 @@ class MuseWebViewManager {
                     if (scheme == "https" || scheme == "http") {
                         return false
                     }
+                    if ((scheme == "blob" || scheme == "data") && view != null) {
+                        handleDownload(
+                            context = context,
+                            profileId = account.id,
+                            owner = view,
+                            url = uri.toString(),
+                            userAgent = view.settings.userAgentString.orEmpty(),
+                            contentDisposition = "",
+                            mimeType = ""
+                        )
+                        return true
+                    }
                     runCatching {
                         context.startActivity(Intent(Intent.ACTION_VIEW, uri))
                     }
                     return true
                 }
 
+                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    super.onPageStarted(view, url, favicon)
+                    if (url != null && url != "about:blank") {
+                        pageErrorCallbacks[account.id]?.invoke(null)
+                    }
+                }
+
+                override fun onReceivedError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    error: WebResourceError?
+                ) {
+                    super.onReceivedError(view, request, error)
+                    if (request?.isForMainFrame != true) return
+                    val code = error?.errorCode
+                    if (code == WebViewClient.ERROR_ABORTED) return
+                    val failingUrl = request.url?.toString()
+                    if (failingUrl.isNullOrBlank() || failingUrl == "about:blank") return
+                    pageErrorCallbacks[account.id]?.invoke(
+                        MuseWebViewError(
+                            accountId = account.id,
+                            url = failingUrl,
+                            errorCode = code,
+                            description = error?.description?.toString()?.takeIf { it.isNotBlank() }
+                                ?: "Halaman gagal dimuat."
+                        )
+                    )
+                }
+
+                override fun onReceivedHttpError(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                    errorResponse: WebResourceResponse?
+                ) {
+                    super.onReceivedHttpError(view, request, errorResponse)
+                    if (request?.isForMainFrame != true) return
+                    val status = errorResponse?.statusCode ?: return
+                    if (status < 400) return
+                    pageErrorCallbacks[account.id]?.invoke(
+                        MuseWebViewError(
+                            accountId = account.id,
+                            url = request.url?.toString(),
+                            errorCode = null,
+                            description = "Server menjawab HTTP $status" +
+                                (errorResponse.reasonPhrase?.takeIf { it.isNotBlank() }
+                                    ?.let { " ($it)" } ?: "") + ".",
+                            httpStatusCode = status
+                        )
+                    )
+                }
+
                 override fun onPageFinished(view: WebView?, url: String?) {
                     super.onPageFinished(view, url)
                     if (view != null && url?.contains("muse.ai", ignoreCase = true) == true) {
-                        view.evaluateJavascript(USAGE_OBSERVER_JS, null)
+                        val observerActive = account.id == activeAccountId
+                        view.evaluateJavascript(
+                            USAGE_OBSERVER_JS +
+                                ";window.__museSetObserverActive && window.__museSetObserverActive($observerActive);",
+                            null
+                        )
                     }
                 }
 
@@ -198,8 +366,10 @@ class MuseWebViewManager {
                     view: WebView?,
                     detail: RenderProcessGoneDetail?
                 ): Boolean {
+                    val callback = rendererGoneCallbacks[account.id]
                     destroyWebView(account.id, clearCache = false)
-                    rendererGoneCallbacks[account.id]?.invoke()
+                    pendingPaintNudge.add(account.id)
+                    callback?.invoke()
                     return true
                 }
             }
@@ -221,10 +391,12 @@ class MuseWebViewManager {
                 }
             }
 
+            val owner = this
             setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
-                enqueueDownload(
+                handleDownload(
                     context = context,
                     profileId = account.id,
+                    owner = owner,
                     url = url,
                     userAgent = userAgent,
                     contentDisposition = contentDisposition,
@@ -250,7 +422,112 @@ class MuseWebViewManager {
         }
     }
 
-    private fun enqueueDownload(
+    private fun handleDownload(
+        context: Context,
+        profileId: String,
+        owner: WebView,
+        url: String,
+        userAgent: String,
+        contentDisposition: String,
+        mimeType: String
+    ) {
+        appContext = context.applicationContext
+        val scheme = Uri.parse(url).scheme?.lowercase()
+        when (scheme) {
+            "blob", "data" -> startInlineDownload(owner, url, contentDisposition, mimeType)
+            "https", "http" -> enqueueHttpDownload(
+                context, profileId, url, userAgent, contentDisposition, mimeType
+            )
+            else -> toast("Unduhan gagal: skema ${scheme ?: "tidak dikenal"} tidak didukung.")
+        }
+    }
+
+    private fun startInlineDownload(
+        owner: WebView,
+        url: String,
+        contentDisposition: String,
+        mimeType: String
+    ) {
+        val downloadId = UUID.randomUUID().toString()
+        val suggestedName = suggestedDownloadName(url, contentDisposition, mimeType)
+        val script = """
+            (function() {
+                var url = ${JSONObject.quote(url)};
+                var downloadId = ${JSONObject.quote(downloadId)};
+                var fileName = ${JSONObject.quote(suggestedName)};
+                var mimeType = ${JSONObject.quote(mimeType)};
+                var maxBytes = $MAX_INLINE_DOWNLOAD_BYTES;
+                function decodeDataUrl(value) {
+                    var comma = value.indexOf(',');
+                    if (comma === -1) throw new Error('data URL tidak valid');
+                    var meta = value.slice(5, comma);
+                    var payload = value.slice(comma + 1);
+                    var type = meta.split(';')[0] || 'application/octet-stream';
+                    var bytes;
+                    if (/;base64$/i.test(meta) || meta.indexOf(';base64;') !== -1) {
+                        var binary = atob(payload.replace(/\s/g, ''));
+                        bytes = new Uint8Array(binary.length);
+                        for (var i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+                    } else {
+                        bytes = new TextEncoder().encode(decodeURIComponent(payload));
+                    }
+                    return new Blob([bytes], { type: type });
+                }
+                async function run() {
+                    try {
+                        var blob;
+                        if (url.indexOf('data:') === 0) {
+                            try {
+                                blob = await (await fetch(url)).blob();
+                            } catch (e) {
+                                blob = decodeDataUrl(url);
+                            }
+                        } else {
+                            var response = await fetch(url);
+                            if (!response.ok) throw new Error('HTTP ' + response.status);
+                            blob = await response.blob();
+                        }
+                        if (!blob || blob.size === 0) throw new Error('berkas kosong');
+                        if (blob.size > maxBytes) {
+                            throw new Error('berkas terlalu besar (' +
+                                Math.round(blob.size / 1048576) + ' MB)');
+                        }
+                        var type = mimeType || blob.type || 'application/octet-stream';
+                        if (!window.MuseContainerBridge ||
+                                !window.MuseContainerBridge.onDownloadStart(
+                                    downloadId, fileName, type, blob.size)) {
+                            return;
+                        }
+                        var buffer = new Uint8Array(await blob.arrayBuffer());
+                        var chunkSize = 196608;
+                        for (var offset = 0; offset < buffer.length; offset += chunkSize) {
+                            var part = buffer.subarray(
+                                offset, Math.min(offset + chunkSize, buffer.length));
+                            var binary = '';
+                            for (var i = 0; i < part.length; i += 32768) {
+                                binary += String.fromCharCode.apply(null,
+                                    part.subarray(i, Math.min(i + 32768, part.length)));
+                            }
+                            if (!window.MuseContainerBridge.onDownloadChunk(
+                                    downloadId, btoa(binary))) {
+                                return;
+                            }
+                        }
+                        window.MuseContainerBridge.onDownloadComplete(downloadId);
+                    } catch (e) {
+                        try {
+                            window.MuseContainerBridge.onDownloadFailed(
+                                downloadId, String((e && e.message) || e));
+                        } catch (ignored) {}
+                    }
+                }
+                run();
+            })();
+        """.trimIndent()
+        owner.post { owner.evaluateJavascript(script, null) }
+    }
+
+    private fun enqueueHttpDownload(
         context: Context,
         profileId: String,
         url: String,
@@ -258,19 +535,11 @@ class MuseWebViewManager {
         contentDisposition: String,
         mimeType: String
     ) {
-        val uri = Uri.parse(url)
-        val scheme = uri.scheme?.lowercase()
-        if (scheme != "https" && scheme != "http") {
-            Toast.makeText(
-                context,
-                "Unduhan skema $scheme belum didukung langsung.",
-                Toast.LENGTH_SHORT
-            ).show()
-            return
-        }
-
         runCatching {
-            val fileName = URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val fileName = uniqueFileName(
+                suggestedDownloadName(url, contentDisposition, mimeType),
+                mimeType
+            )
             val cookie = if (isMultiProfileSupported) {
                 runCatching { ProfileStore.getInstance().getProfile(profileId) }
                     .getOrNull()
@@ -279,15 +548,10 @@ class MuseWebViewManager {
             } else {
                 CookieManager.getInstance().getCookie(url)
             }
-
-            val request = DownloadManager.Request(uri).apply {
-                setMimeType(mimeType)
-                if (!cookie.isNullOrBlank()) {
-                    addRequestHeader("Cookie", cookie)
-                }
-                if (userAgent.isNotBlank()) {
-                    addRequestHeader("User-Agent", userAgent)
-                }
+            val request = DownloadManager.Request(Uri.parse(url)).apply {
+                if (mimeType.isNotBlank()) setMimeType(mimeType)
+                if (!cookie.isNullOrBlank()) addRequestHeader("Cookie", cookie)
+                if (userAgent.isNotBlank()) addRequestHeader("User-Agent", userAgent)
                 setTitle(fileName)
                 setDescription("Mengunduh dari Muse AI")
                 setNotificationVisibility(
@@ -295,19 +559,201 @@ class MuseWebViewManager {
                 )
                 setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
             }
-
-            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+            val manager = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+                ?: error("DownloadManager tidak tersedia")
             manager.enqueue(request)
-            Toast.makeText(context, "Mengunduh $fileName", Toast.LENGTH_SHORT).show()
-        }.onFailure {
-            Toast.makeText(context, "Gagal memulai unduhan", Toast.LENGTH_SHORT).show()
+            toast("Mengunduh $fileName ke Downloads")
+        }.onFailure { error ->
+            toast("Unduhan gagal dimulai: ${error.message ?: error.javaClass.simpleName}")
+        }
+    }
+
+    private fun suggestedDownloadName(
+        url: String,
+        contentDisposition: String,
+        mimeType: String
+    ): String {
+        val dispositionName = Regex(
+            """filename\*?=(?:UTF-8''|")?([^";]+)""",
+            RegexOption.IGNORE_CASE
+        ).find(contentDisposition)?.groupValues?.getOrNull(1)?.trim()?.trim('"')
+            ?.let { runCatching { URLDecoder.decode(it, "UTF-8") }.getOrDefault(it) }
+            ?.takeIf { it.isNotBlank() }
+        if (dispositionName != null) return dispositionName
+        val scheme = Uri.parse(url).scheme?.lowercase()
+        if (scheme == "https" || scheme == "http") {
+            return URLUtil.guessFileName(url, contentDisposition, mimeType)
+        }
+        return "muse-download"
+    }
+
+    private fun uniqueFileName(rawName: String, mimeType: String?): String {
+        val cleaned = rawName.substringAfterLast('/').substringAfterLast('\\')
+            .replace(Regex("[\\u0000-\\u001F<>:\"\/\\\\|?*]"), "_")
+            .trim()
+            .ifBlank { "muse-download" }
+        val dot = cleaned.lastIndexOf('.')
+        val base = if (dot > 0) cleaned.substring(0, dot) else cleaned
+        val extension = if (dot > 0) cleaned.substring(dot) else extensionForMime(mimeType)
+        val stamp = SimpleDateFormat("yyyyMMdd_HHmmss_SSS", Locale.US).format(Date())
+        return "${base}_$stamp$extension"
+    }
+
+    private fun extensionForMime(mimeType: String?): String =
+        when (mimeType?.substringBefore(';')?.trim()?.lowercase()) {
+            "image/png" -> ".png"
+            "image/jpeg" -> ".jpg"
+            "image/gif" -> ".gif"
+            "image/webp" -> ".webp"
+            "application/pdf" -> ".pdf"
+            "application/zip" -> ".zip"
+            "application/json" -> ".json"
+            "text/plain" -> ".txt"
+            "text/html" -> ".html"
+            "text/csv" -> ".csv"
+            "text/markdown" -> ".md"
+            "audio/mpeg" -> ".mp3"
+            "audio/wav", "audio/x-wav" -> ".wav"
+            "video/mp4" -> ".mp4"
+            else -> ".bin"
+        }
+
+    private class PendingDownload(
+        val accountId: String,
+        val fileName: String,
+        val mimeType: String,
+        val uri: Uri?,
+        val file: File?,
+        val output: OutputStream,
+        var bytesWritten: Long = 0L
+    )
+
+    private fun openPendingDownload(
+        accountId: String,
+        downloadId: String,
+        suggestedName: String,
+        mimeType: String,
+        expectedBytes: Long
+    ): Boolean {
+        val context = appContext ?: return false
+        val cleanMime = mimeType.substringBefore(';').trim()
+            .ifBlank { "application/octet-stream" }
+        val fileName = uniqueFileName(suggestedName, cleanMime)
+        var createdUri: Uri? = null
+        var createdFile: File? = null
+        return runCatching {
+            if (expectedBytes > MAX_INLINE_DOWNLOAD_BYTES) {
+                error("berkas terlalu besar (${expectedBytes / 1048576} MB)")
+            }
+            val pending = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.DISPLAY_NAME, fileName)
+                    put(MediaStore.Downloads.MIME_TYPE, cleanMime)
+                    put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                    put(MediaStore.Downloads.IS_PENDING, 1)
+                }
+                val uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                    ?: error("MediaStore menolak membuat berkas di Downloads")
+                createdUri = uri
+                val output = resolver.openOutputStream(uri)
+                    ?: error("tidak bisa membuka berkas tujuan di Downloads")
+                PendingDownload(accountId, fileName, cleanMime, uri, null, output)
+            } else {
+                val dir = context.getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
+                    ?: context.filesDir
+                dir.mkdirs()
+                val file = File(dir, fileName)
+                createdFile = file
+                PendingDownload(accountId, fileName, cleanMime, null, file, file.outputStream())
+            }
+            synchronized(pendingDownloads) { pendingDownloads[downloadId] = pending }
+            toast("Mengunduh $fileName ke Downloads")
+            true
+        }.getOrElse { error ->
+            if (createdUri != null) {
+                runCatching { context.contentResolver.delete(createdUri, null, null) }
+            }
+            if (createdFile != null) {
+                runCatching { createdFile.delete() }
+            }
+            toast("Unduhan gagal: ${error.message ?: error.javaClass.simpleName}")
+            false
+        }
+    }
+
+    private fun writeDownloadChunk(downloadId: String, base64Chunk: String): Boolean {
+        val pending = synchronized(pendingDownloads) { pendingDownloads[downloadId] }
+            ?: return false
+        return runCatching {
+            val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+            if (pending.bytesWritten + bytes.size > MAX_INLINE_DOWNLOAD_BYTES) {
+                error("berkas melebihi batas ${MAX_INLINE_DOWNLOAD_BYTES / 1048576} MB")
+            }
+            pending.output.write(bytes)
+            pending.bytesWritten += bytes.size
+            true
+        }.getOrElse { error ->
+            failPendingDownload(downloadId, error.message ?: error.javaClass.simpleName)
+            false
+        }
+    }
+
+    private fun completePendingDownload(downloadId: String) {
+        val pending = synchronized(pendingDownloads) { pendingDownloads.remove(downloadId) }
+            ?: return
+        runCatching {
+            pending.output.flush()
+            pending.output.close()
+            val context = appContext ?: error("konteks aplikasi tidak tersedia")
+            if (pending.uri != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                val values = ContentValues().apply {
+                    put(MediaStore.Downloads.IS_PENDING, 0)
+                }
+                if (context.contentResolver.update(pending.uri, values, null, null) == 0) {
+                    error("MediaStore gagal menyelesaikan berkas")
+                }
+            }
+            val location = if (pending.file != null) {
+                "folder Downloads aplikasi"
+            } else {
+                "Downloads"
+            }
+            toast("Unduhan selesai: ${pending.fileName} ($location)")
+        }.onFailure { error ->
+            deletePendingDownload(pending)
+            toast("Unduhan gagal: ${error.message ?: error.javaClass.simpleName}")
+        }
+    }
+
+    private fun failPendingDownload(downloadId: String, reason: String) {
+        val pending = synchronized(pendingDownloads) { pendingDownloads.remove(downloadId) }
+        if (pending != null) deletePendingDownload(pending)
+        toast("Unduhan gagal: ${reason.ifBlank { "sebab tidak diketahui" }}")
+    }
+
+    private fun deletePendingDownload(pending: PendingDownload) {
+        runCatching { pending.output.close() }
+        val context = appContext
+        if (pending.uri != null && context != null) {
+            runCatching { context.contentResolver.delete(pending.uri, null, null) }
+        }
+        if (pending.file != null) {
+            runCatching { pending.file.delete() }
+        }
+    }
+
+    private fun toast(message: String) {
+        val context = appContext ?: return
+        mainHandler.post {
+            Toast.makeText(context, message, Toast.LENGTH_LONG).show()
         }
     }
 
     fun pauseOtherWebViews(exceptId: String? = null) {
         cachedWebViews.forEach { (id, webView) ->
             if (id != exceptId) {
-                runCatching { webView.onPause() }
+                pauseWebView(webView)
             }
         }
     }
@@ -316,10 +762,38 @@ class MuseWebViewManager {
         pauseOtherWebViews(exceptId = null)
     }
 
+    fun pauseWebView(accountId: String) {
+        cachedWebViews[accountId]?.let { pauseWebView(it) }
+    }
+
+    fun pauseWebView(webView: WebView) {
+        setObserverActive(webView, false)
+        runCatching { webView.onPause() }
+    }
+
     fun resumeActiveWebView(accountId: String) {
         val webView = cachedWebViews[accountId] ?: return
+        activeAccountId = accountId
         runCatching {
-            nudgeWebViewPaint(webView)
+            webView.resumeTimers()
+            webView.onResume()
+            setObserverActive(webView, true)
+            if (pendingPaintNudge.remove(accountId)) {
+                nudgeWebViewPaint(webView)
+            }
+        }
+    }
+
+    fun setObserverActive(accountId: String, active: Boolean) {
+        cachedWebViews[accountId]?.let { setObserverActive(it, active) }
+    }
+
+    private fun setObserverActive(webView: WebView, active: Boolean) {
+        runCatching {
+            webView.evaluateJavascript(
+                "window.__museSetObserverActive && window.__museSetObserverActive($active)",
+                null
+            )
         }
     }
 
@@ -336,8 +810,16 @@ class MuseWebViewManager {
         }
     }
 
-    private fun evictOldestWarmIfNeeded(exceptId: String) {
-        while (cachedWebViews.size >= MAX_WARM_WEBVIEWS) {
+    private fun trimWarmWebViews(
+        exceptId: String?,
+        reserveSlotForNew: Boolean = false
+    ) {
+        val limit = if (reserveSlotForNew) {
+            (maxWarmWebViews - 1).coerceAtLeast(0)
+        } else {
+            maxWarmWebViews
+        }
+        while (cachedWebViews.size > limit) {
             val victim = cachedWebViews.keys.firstOrNull { it != exceptId } ?: break
             destroyWebView(victim, clearCache = false)
         }
@@ -345,9 +827,16 @@ class MuseWebViewManager {
 
     fun flushAllCookies() {
         if (isMultiProfileSupported) {
-            val store = ProfileStore.getInstance()
-            cachedWebViews.keys.forEach { id ->
-                runCatching { store.getProfile(id)?.cookieManager?.flush() }
+            cachedWebViews.keys.forEach { id -> flushCookies(id) }
+        } else {
+            runCatching { CookieManager.getInstance().flush() }
+        }
+    }
+
+    private fun flushCookies(profileId: String) {
+        if (isMultiProfileSupported) {
+            runCatching {
+                ProfileStore.getInstance().getProfile(profileId)?.cookieManager?.flush()
             }
         } else {
             runCatching { CookieManager.getInstance().flush() }
@@ -359,7 +848,27 @@ class MuseWebViewManager {
         usageCallbacks.remove(profileId)
         syncFailedCallbacks.remove(profileId)
         rendererGoneCallbacks.remove(profileId)
+        identityCallbacks.remove(profileId)
+        sessionStatusCallbacks.remove(profileId)
+        incomingMessageCallbacks.remove(profileId)
+        approvalsCallbacks.remove(profileId)
+        scheduledTasksCallbacks.remove(profileId)
+        pageErrorCallbacks.remove(profileId)
+        if (activeAccountId == profileId) {
+            activeAccountId = null
+        }
         val webView = cachedWebViews.remove(profileId) ?: return
+        downloadExecutor.execute {
+            val orphaned = synchronized(pendingDownloads) {
+                pendingDownloads.entries
+                    .filter { it.value.accountId == profileId }
+                    .map { it.key }
+            }
+            orphaned.forEach {
+                failPendingDownload(it, "akun ditutup sebelum unduhan selesai")
+            }
+        }
+        flushCookies(profileId)
         (webView.parent as? ViewGroup)?.removeView(webView)
         webView.stopLoading()
         webView.loadUrl("about:blank")
@@ -398,7 +907,11 @@ class MuseWebViewManager {
 
     fun scanUsageNow(webView: WebView) {
         webView.evaluateJavascript(USAGE_OBSERVER_JS) {
-            webView.evaluateJavascript("window.__museSyncUsageNow && window.__museSyncUsageNow(true)", null)
+            webView.evaluateJavascript(
+                "window.__museSetObserverActive && window.__museSetObserverActive(true);" +
+                    "window.__museSyncUsageNow && window.__museSyncUsageNow(true)",
+                null
+            )
         }
     }
 
@@ -491,6 +1004,32 @@ class MuseWebViewManager {
             postToWebView { scheduledTasksCallbacks[accountId]?.invoke(list) }
         }
 
+        @JavascriptInterface
+        fun onDownloadStart(
+            downloadId: String,
+            fileName: String,
+            mimeType: String,
+            expectedBytes: Long
+        ): Boolean = openPendingDownload(accountId, downloadId, fileName, mimeType, expectedBytes)
+
+        @JavascriptInterface
+        fun onDownloadChunk(downloadId: String, base64Chunk: String): Boolean {
+            val future = downloadExecutor.submit<Boolean> {
+                writeDownloadChunk(downloadId, base64Chunk)
+            }
+            return runCatching { future.get() }.getOrDefault(false)
+        }
+
+        @JavascriptInterface
+        fun onDownloadComplete(downloadId: String) {
+            downloadExecutor.execute { completePendingDownload(downloadId) }
+        }
+
+        @JavascriptInterface
+        fun onDownloadFailed(downloadId: String, reason: String) {
+            downloadExecutor.execute { failPendingDownload(downloadId, reason) }
+        }
+
         private fun postToWebView(block: () -> Unit) {
             val webView = cachedWebViews[accountId]
             if (webView != null) {
@@ -502,7 +1041,10 @@ class MuseWebViewManager {
     }
 
     companion object {
-        private const val MAX_WARM_WEBVIEWS = 3
+        private const val PREFS_NAME = "muse_webview_prefs"
+        private const val KEY_WARM_WEBVIEWS = "warm_webviews"
+        private const val DEFAULT_MAX_WARM_WEBVIEWS = 1
+        private const val MAX_INLINE_DOWNLOAD_BYTES = 128L * 1024L * 1024L
         private val USAGE_OBSERVER_JS = """
             (function() {
               if (!location.hostname || location.hostname.indexOf('muse.ai') === -1) return;
@@ -588,9 +1130,30 @@ class MuseWebViewManager {
               }
 
               function extractDomUsage() {
-                var body = document.body;
-                if (!body) return null;
-                var rawText = body.innerText || '';
+                var roots = [];
+                var panel = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"]');
+                if (panel) roots.push(panel);
+                var dialog = document.querySelector('[role="dialog"]');
+                if (dialog && roots.indexOf(dialog) === -1) roots.push(dialog);
+                var main = document.querySelector('main');
+                if (main && roots.indexOf(main) === -1) roots.push(main);
+                var root = null;
+                for (var r = 0; r < roots.length; r++) {
+                  var rootText = roots[r].textContent || '';
+                  if (rootText.indexOf('% used') !== -1 || rootText.indexOf('Weekly limit') !== -1) {
+                    root = roots[r];
+                    break;
+                  }
+                }
+                if (!root) {
+                  if (!document.body) return null;
+                  var bodyText = document.body.textContent || '';
+                  if (bodyText.indexOf('% used') === -1 && bodyText.indexOf('Weekly limit') === -1) {
+                    return null;
+                  }
+                  root = document.body;
+                }
+                var rawText = root.innerText || '';
                 if (!rawText || (rawText.indexOf('% used') === -1 && rawText.indexOf('Weekly limit') === -1)) {
                   return null;
                 }
@@ -733,80 +1296,123 @@ class MuseWebViewManager {
                 return ok;
               };
 
+              if (window.__museObserverActive === undefined) {
+                window.__museObserverActive = true;
+              }
+
               if (!window.__museRawFetch) {
                 window.__museRawFetch = window.fetch.bind(window);
                 window.fetch = async function() {
-                  var args = arguments;
-                  var url = typeof args[0] === 'string' ? args[0] : (args[0] && args[0].url) || '';
-                  var res = await window.__museRawFetch.apply(window, args);
+                  var input = arguments[0];
+                  var init = arguments[1] || {};
+                  var res = await window.__museRawFetch.apply(window, arguments);
                   try {
-                    if (url && url.indexOf('/api/session') !== -1) {
-                      var sClone = res.clone();
-                      sClone.json().then(function(sData) {
-                        if (window.MuseContainerBridge && window.MuseContainerBridge.onSessionStatus) {
-                          window.MuseContainerBridge.onSessionStatus(
-                            sData && (sData.vm_state || sData.status) ? String(sData.vm_state || sData.status) : '',
-                            sData && sData.vm_name ? String(sData.vm_name) : '',
-                            res.status === 401
-                          );
-                        }
-                      }).catch(function() {
-                        if (res.status === 401 && window.MuseContainerBridge && window.MuseContainerBridge.onSessionStatus) {
-                          window.MuseContainerBridge.onSessionStatus('', '', true);
-                        }
-                      });
-                    } else if (res.status === 401 && url && url.indexOf('muse.ai') !== -1) {
-                      if (window.MuseContainerBridge && window.MuseContainerBridge.onSessionStatus) {
-                        window.MuseContainerBridge.onSessionStatus('', '', true);
-                      }
-                    }
-                    if (url && (url === '/' || url.indexOf('muse.ai/') !== -1) && url.indexOf('/api/falco') === -1) {
-                      var clone = res.clone();
-                      clone.text().then(function(txt) {
-                        var subParsed = parseRscText(txt);
-                        if (subParsed) {
-                          emitQuota(subParsed, false);
-                        } else if (/\/api\/hatch\/.*(chat|message|run|agent|stream)/i.test(url)) {
-                          if (window.__musePostChatTimer) clearTimeout(window.__musePostChatTimer);
-                          window.__musePostChatTimer = setTimeout(function() {
-                            window.__museSyncUsageNow(false);
-                          }, 2200);
-                        }
-                      }).catch(function() {});
-                    }
+                    handleFetchResponse(input, init, res);
                   } catch (e) {}
                   return res;
                 };
               }
 
-              if (!window.__museUsageObserverInstalled) {
-                window.__museUsageObserverInstalled = true;
-                var timer = null;
-                var observer = new MutationObserver(function() {
-                  if (timer) clearTimeout(timer);
-                  timer = setTimeout(function() {
-                    var domParsed = extractDomUsage();
-                    if (domParsed) emitQuota(domParsed, false);
-                  }, 500);
-                });
-                if (document.body) {
-                  observer.observe(document.body, { childList: true, subtree: true, characterData: true });
+              function headerValue(headers, name) {
+                try {
+                  if (!headers) return '';
+                  if (typeof headers.get === 'function') return headers.get(name) || '';
+                  if (Array.isArray(headers)) {
+                    for (var i = 0; i < headers.length; i++) {
+                      var pair = headers[i];
+                      if (pair && String(pair[0] || '').toLowerCase() === name) {
+                        return String(pair[1] || '');
+                      }
+                    }
+                    return '';
+                  }
+                  for (var key in headers) {
+                    if (key.toLowerCase() === name) return String(headers[key] || '');
+                  }
+                } catch (e) {}
+                return '';
+              }
+
+              function emitSessionStatus(state, name, expired) {
+                if (window.MuseContainerBridge && window.MuseContainerBridge.onSessionStatus) {
+                  window.MuseContainerBridge.onSessionStatus(state || '', name || '', !!expired);
                 }
               }
 
-              if (!window.__museExtendedObserversInstalled) {
-                window.__museExtendedObserversInstalled = true;
+              function handleFetchResponse(input, init, res) {
+                var url = typeof input === 'string' ? input : (input && input.url) || String(input || '');
+                if (!url) return;
+                var path = url;
+                try {
+                  path = new URL(url, location.href).pathname;
+                } catch (e) {}
+                if (path.indexOf('/api/session') !== -1) {
+                  res.clone().json().then(function(data) {
+                    emitSessionStatus(
+                      data && (data.vm_state || data.status)
+                        ? String(data.vm_state || data.status) : '',
+                      data && data.vm_name ? String(data.vm_name) : '',
+                      res.status === 401
+                    );
+                  }).catch(function() {
+                    if (res.status === 401) emitSessionStatus('', '', true);
+                  });
+                  return;
+                }
+                if (res.status === 401 && path.indexOf('/api/') === 0) {
+                  emitSessionStatus('', '', true);
+                }
+                var actionId = headerValue(init.headers, 'next-action') ||
+                  headerValue(input && input.headers, 'next-action');
+                var isSubscriptionAction = !!actionId && (
+                  actionId === window.__museSubActionId ||
+                  actionId === FALLBACK_SUB_ACTION_ID
+                );
+                var isUsageEndpoint = /\/(subscription|usage)(\/|$)/i.test(path);
+                if (isSubscriptionAction || isUsageEndpoint) {
+                  var contentType = '';
+                  try {
+                    contentType = res.headers.get('content-type') || '';
+                  } catch (e) {}
+                  if (contentType.indexOf('application/json') !== -1) {
+                    res.clone().json().then(function(data) {
+                      var parsed = parseSubscriptionObject(
+                        data && data.subscription ? data.subscription : data);
+                      if (parsed) emitQuota(parsed, false);
+                    }).catch(function() {});
+                  } else {
+                    res.clone().text().then(function(text) {
+                      var parsed = parseRscText(text);
+                      if (parsed) emitQuota(parsed, false);
+                    }).catch(function() {});
+                  }
+                  return;
+                }
+                if (res.ok && window.__museObserverActive &&
+                    /\/api\/hatch\/.*(chat|message|run|agent|stream)/i.test(path)) {
+                  if (window.__musePostChatTimer) clearTimeout(window.__musePostChatTimer);
+                  window.__musePostChatTimer = setTimeout(function() {
+                    if (window.__museObserverActive) window.__museSyncUsageNow(false);
+                  }, 2200);
+                }
+              }
+
+              if (!window.__museObserverInstalled) {
+                window.__museObserverInstalled = true;
                 window.__musePageSettled = false;
                 window.__museLastAssistantCount = 0;
                 window.__museLastIdentity = '';
                 window.__museLastApprovals = -1;
                 window.__museLastTasksJson = '';
+                window.__museObservedPanel = null;
+                window.__museObservedMain = null;
+                var observerTimer = null;
 
                 function detectIdentity() {
                   try {
-                    var t = document.title || '';
-                    var m = t.match(/Chat\s*[—\-]\s*(.+)$/i);
-                    var name = m && m[1] ? m[1].trim() : '';
+                    var title = document.title || '';
+                    var match = title.match(/Chat\s*[—\-]\s*(.+)$/i);
+                    var name = match && match[1] ? match[1].trim() : '';
                     if (!name) {
                       var idEl = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"] [data-testid*="identity"], header [data-testid*="user"]');
                       if (idEl && idEl.textContent) name = idEl.textContent.trim().split('\n')[0].trim();
@@ -832,30 +1438,35 @@ class MuseWebViewManager {
                     var tasks = [];
                     var headings = panel.querySelectorAll('h3');
                     for (var i = 0; i < headings.length; i++) {
-                      var ht = (headings[i].textContent || '').trim();
-                      if (/scheduled tasks?/i.test(ht)) {
-                        tasks.push(ht);
+                      var headingText = (headings[i].textContent || '').trim();
+                      if (/scheduled tasks?/i.test(headingText)) {
+                        tasks.push(headingText);
                         var nextEl = headings[i].nextElementSibling;
                         if (nextEl) {
                           var items = nextEl.querySelectorAll('li, [role="listitem"], p');
                           for (var j = 0; j < items.length && tasks.length < 6; j++) {
-                            var it = (items[j].textContent || '').trim();
-                            if (it) tasks.push(it);
+                            var itemText = (items[j].textContent || '').trim();
+                            if (itemText) tasks.push(itemText);
                           }
                         }
                       }
                     }
-                    var tJson = JSON.stringify(tasks);
-                    if (tJson !== window.__museLastTasksJson && window.MuseContainerBridge && window.MuseContainerBridge.onScheduledTasksUpdated) {
-                      window.__museLastTasksJson = tJson;
-                      window.MuseContainerBridge.onScheduledTasksUpdated(tJson);
+                    var tasksJson = JSON.stringify(tasks);
+                    if (tasksJson !== window.__museLastTasksJson && window.MuseContainerBridge && window.MuseContainerBridge.onScheduledTasksUpdated) {
+                      window.__museLastTasksJson = tasksJson;
+                      window.MuseContainerBridge.onScheduledTasksUpdated(tasksJson);
                     }
                   } catch (e) {}
                 }
 
+                function assistantMessages() {
+                  var scope = document.querySelector('main') || document;
+                  return scope.querySelectorAll('[aria-label*="Assistant message" i], [data-testid*="assistant-message" i]');
+                }
+
                 function detectIncomingAssistant() {
                   try {
-                    var msgs = document.querySelectorAll('[aria-label*="Assistant message" i], [data-testid*="assistant-message" i]');
+                    var msgs = assistantMessages();
                     var count = msgs.length;
                     if (!window.__musePageSettled) {
                       window.__museLastAssistantCount = count;
@@ -888,33 +1499,87 @@ class MuseWebViewManager {
                   window.Notification.requestPermission = OrigNotif.requestPermission ? OrigNotif.requestPermission.bind(OrigNotif) : undefined;
                 }
 
-                setTimeout(function() {
-                  window.__musePageSettled = true;
+                function runObserverWork() {
+                  if (!window.__museObserverActive) return;
+                  bindObserverTargets();
                   detectIdentity();
                   detectPanelState();
-                  var msgs = document.querySelectorAll('[aria-label*="Assistant message" i], [data-testid*="assistant-message" i]');
-                  window.__museLastAssistantCount = msgs.length;
-                }, 2500);
+                  detectIncomingAssistant();
+                  var domParsed = extractDomUsage();
+                  if (domParsed) emitQuota(domParsed, false);
+                }
 
-                var extTimer = null;
-                var extObserver = new MutationObserver(function() {
-                  if (extTimer) clearTimeout(extTimer);
-                  extTimer = setTimeout(function() {
+                function scheduleObserverWork() {
+                  if (!window.__museObserverActive) return;
+                  if (observerTimer) clearTimeout(observerTimer);
+                  observerTimer = setTimeout(runObserverWork, 1500);
+                }
+
+                var observer = new MutationObserver(scheduleObserverWork);
+                window.__museObserver = observer;
+
+                function bindObserverTargets() {
+                  if (!window.__museObserverActive) return;
+                  var main = document.querySelector('main');
+                  if (main && main !== window.__museObservedMain) {
+                    window.__museObservedMain = main;
+                    observer.observe(main, { childList: true, subtree: true });
+                  }
+                  var panel = document.querySelector('[data-testid="hatch-status-panel-sliding-surface"]');
+                  if (panel && panel !== window.__museObservedPanel) {
+                    window.__museObservedPanel = panel;
+                    observer.observe(panel, { childList: true, subtree: true });
+                  }
+                }
+
+                function startObserver() {
+                  observer.disconnect();
+                  window.__museObservedPanel = null;
+                  window.__museObservedMain = null;
+                  if (document.body) {
+                    observer.observe(document.body, { childList: true });
+                  }
+                  var titleEl = document.querySelector('title');
+                  if (titleEl) {
+                    observer.observe(titleEl, { childList: true, characterData: true });
+                  }
+                  bindObserverTargets();
+                }
+
+                window.__museSetObserverActive = function(active) {
+                  window.__museObserverActive = !!active;
+                  if (!active) {
+                    if (observerTimer) clearTimeout(observerTimer);
+                    observerTimer = null;
+                    if (window.__musePostChatTimer) clearTimeout(window.__musePostChatTimer);
+                    observer.disconnect();
+                    window.__museObservedPanel = null;
+                    window.__museObservedMain = null;
+                    return;
+                  }
+                  window.__museLastAssistantCount = assistantMessages().length;
+                  startObserver();
+                  scheduleObserverWork();
+                };
+
+                setTimeout(function() {
+                  window.__musePageSettled = true;
+                  window.__museLastAssistantCount = assistantMessages().length;
+                  if (window.__museObserverActive) {
                     detectIdentity();
                     detectPanelState();
-                    detectIncomingAssistant();
-                  }, 600);
-                });
-                if (document.body) {
-                  extObserver.observe(document.body, { childList: true, subtree: true, characterData: true });
+                  }
+                }, 2500);
+
+                if (window.__museObserverActive) {
+                  startObserver();
                 }
               }
 
-              // Auto-sync once shortly after page load without needing to open General
               if (!window.__museInitialSyncScheduled) {
                 window.__museInitialSyncScheduled = true;
                 setTimeout(function() {
-                  window.__museSyncUsageNow(false);
+                  if (window.__museObserverActive) window.__museSyncUsageNow(false);
                 }, 1400);
               }
             })();

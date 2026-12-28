@@ -4,6 +4,7 @@ import android.app.ActivityManager
 import android.content.Context
 import android.os.Environment
 import android.os.StatFs
+import android.os.SystemClock
 import androidx.webkit.WebViewCompat
 import com.museai.container.ui.HomeTelemetry
 import com.museai.container.ui.MuseAccount
@@ -17,12 +18,15 @@ import java.util.Date
 import java.util.Locale
 
 class TelemetryCollector(private val context: Context) {
+    private var cachedProfileStorageBytes: Long? = null
+    private var profileStorageCalculatedAtMs: Long = 0L
 
     fun collectLocalSnapshot(
         multiProfileSupported: Boolean,
         warmWebViewCount: Int,
         cookieProfileCount: Int,
-        previous: HomeTelemetry
+        previous: HomeTelemetry,
+        forceProfileSizeRefresh: Boolean = false
     ): HomeTelemetry {
         val runtime = Runtime.getRuntime()
         val heapUsedMb = ((runtime.totalMemory() - runtime.freeMemory()) / (1024 * 1024)).toInt()
@@ -37,7 +41,7 @@ class TelemetryCollector(private val context: Context) {
         val usedRamGb = usedRamBytes / (1024f * 1024f * 1024f)
         val ramPercent = ((usedRamBytes * 100L) / totalRamBytes).toInt().coerceIn(0, 100)
 
-        val storageBytes = calculateAppWebDataSize()
+        val storageBytes = profileStorageBytes(forceProfileSizeRefresh)
         val freeGb = runCatching {
             val stat = StatFs(Environment.getDataDirectory().path)
             stat.availableBytes / (1024f * 1024f * 1024f)
@@ -115,6 +119,21 @@ class TelemetryCollector(private val context: Context) {
         )
     }
 
+    @Synchronized
+    private fun profileStorageBytes(forceRefresh: Boolean): Long {
+        val cached = cachedProfileStorageBytes
+        val nowMs = SystemClock.elapsedRealtime()
+        if (!forceRefresh && cached != null &&
+            nowMs - profileStorageCalculatedAtMs < PROFILE_SIZE_CACHE_MS
+        ) {
+            return cached
+        }
+        val calculated = calculateAppWebDataSize()
+        cachedProfileStorageBytes = calculated
+        profileStorageCalculatedAtMs = nowMs
+        return calculated
+    }
+
     private fun calculateAppWebDataSize(): Long {
         val dataDir = context.applicationInfo.dataDir?.let(::File)
         val webViewDirs = dataDir
@@ -139,5 +158,9 @@ class TelemetryCollector(private val context: Context) {
     private fun formatNow(): String {
         val fmt = SimpleDateFormat("HH:mm:ss", Locale.getDefault())
         return fmt.format(Date())
+    }
+
+    private companion object {
+        const val PROFILE_SIZE_CACHE_MS = 60_000L
     }
 }

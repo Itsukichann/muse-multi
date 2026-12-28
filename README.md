@@ -16,7 +16,7 @@
   - **Sesi (`SessionsPage`)**: Manajemen tab WebView yang masih aktif (*warm*) di RAM beserta daftar profil yang memiliki cookie tersimpan.
 - **Workspace WebView (`WebViewWorkspaceScreen`)**: File chooser untuk upload, `DownloadManager` untuk unduhan, penanganan tombol *Back*, serta tombol pengalih akun **floating & draggable** yang menyimpan posisi terakhir.
 - **Sinkronisasi Kuota Token Otomatis (`v1.3.0`)**: Membaca kuota **Weekly** (persentase terpakai & tanggal reset) dan **Additional Tokens** (persentase terpakai, sisa token, status permanen) secara otomatis tanpa membuka menu General, melalui Server Action `fetchSubscriptionAction` pada sesi `muse.ai` yang sudah login.
-- **Release Optimization**: R8 minification (`isMinifyEnabled = true`), resource shrinking (`isShrinkResources = true`), akselerasi hardware, dan dukungan high refresh rate.
+- **Release Optimization**: R8 minification (`isMinifyEnabled = true`) dengan *keep rules* sempit (hanya bridge `@JavascriptInterface` dan callback `WebViewClient`/`WebChromeClient`), resource shrinking (`isShrinkResources = true`), Baseline Profile manual (`app/src/main/baselineProfiles/baseline-prof.txt` + `androidx.profileinstaller`), akselerasi hardware, dan dukungan high refresh rate.
 
 ### Fitur Baru v1.3.1 (deteksi akun & realtime ops)
 - **Auto-detect nama akun/companion (`detectedName`)**: Membaca identitas akun yang sedang login (`document.title` & data Identity) lalu menampilkannya sebagai subtitle pada kartu akun.
@@ -26,6 +26,13 @@
 - **Ringkasan Scheduled Tasks & Ops di `Monitor`**: Kartu **MUSE OPS** dengan jumlah VM live, total unread, total approval, akun kedaluwarsa, serta daftar `scheduledTasks` per akun.
 - **Floating Quick-Bar dengan tombol pintas**: Chip **Chats** (`hatch-chat-switcher-trigger`), **Search** (`hatch-nav-search`), dan **Settings** (`hatch-dock-more`) yang memicu klik elemen web via `MuseWebViewManager.triggerWebAction`; quick-bar tetap ringkas, draggable, dan dapat dilipat.
 
+### Changelog v1.4.0 (belum dirilis)
+- **Warm WebView default 1**: Jumlah WebView yang dipertahankan *warm* di RAM secara default adalah **1** (hanya akun yang sedang dibuka), untuk menghemat memori.
+- **Konsekuensi mode 1 — notifikasi akun latar hilang**: Dengan warm WebView = 1, akun lain tidak lagi hidup di latar belakang, sehingga **notifikasi pesan masuk dan approval dari akun latar tidak akan muncul** sampai akun tersebut dibuka kembali. Ini trade-off yang disengaja demi penghematan RAM; badge unread/approval baru terbarui saat akun dibuka.
+- **Download `blob:`**: Unduhan dari URL `blob:` di dalam WebView kini ditangani dan disimpan ke folder Downloads, selain unduhan HTTP biasa melalui `DownloadManager`.
+- **Baseline Profile**: Ditambahkan `baseline-prof.txt` manual (aturan *startup* umum, ditulis tangan tanpa perangkat/Macrobenchmark) di `app/src/main/baselineProfiles/` beserta dependensi `androidx.profileinstaller:profileinstaller:1.3.1`, agar ART mengompilasi jalur *cold start* lebih awal. Regenerasi dengan modul Macrobenchmark bila perangkat tersedia.
+- **R8 keep rules dipersempit**: Keep menyeluruh `com.museai.container.**` dan `androidx.webkit.**` dihapus; yang dipertahankan hanya metode bridge `@JavascriptInterface`, callback `WebViewClient`/`WebChromeClient`, dan tidak ada keep refleksi karena aplikasi tidak memakai refleksi/serialisasi berbasis refleksi (persistensi memakai pemetaan `org.json` manual).
+
 ---
 
 ## Tech Stack
@@ -33,6 +40,7 @@
 - **Bahasa**: Kotlin (JVM Target 17)
 - **UI**: Jetpack Compose + Material 3 (`compose-bom:2024.10.01`)
 - **Multi-Profile Engine**: `androidx.webkit:webkit:1.12.1`
+- **Baseline Profile**: `androidx.profileinstaller:profileinstaller:1.3.1` + `app/src/main/baselineProfiles/baseline-prof.txt` (manual)
 - **Build System**: Gradle Kotlin DSL (`compileSdk = 34`, `minSdk = 26`, `targetSdk = 34`)
 
 ---
@@ -42,6 +50,7 @@
 ```text
 app/src/main/
 ├── AndroidManifest.xml
+├── baselineProfiles/baseline-prof.txt # Baseline Profile manual (startup)
 ├── proguard-rules.pro
 ├── java/com/museai/container/
 │   ├── MainActivity.kt              # Entry point, state, lifecycle & handler deep-link notifikasi

@@ -1,4 +1,11 @@
 package com.museai.container.ui
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Build
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -17,13 +24,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.CleaningServices
-import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Lock
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
@@ -111,7 +111,7 @@ fun SessionsPage(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Memory,
+                                    imageVector = Icons.Rounded.Settings,
                                     contentDescription = null,
                                     tint = MuseColors.LavenderDeep,
                                     modifier = Modifier.size(18.dp)
@@ -144,7 +144,7 @@ fun SessionsPage(
                                     horizontalArrangement = Arrangement.spacedBy(4.dp)
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Rounded.CleaningServices,
+                                        imageVector = Icons.Rounded.Build,
                                         contentDescription = null,
                                         tint = MuseColors.Ink,
                                         modifier = Modifier.size(14.dp)
@@ -246,7 +246,7 @@ fun SessionsPage(
                                 contentAlignment = Alignment.Center
                             ) {
                                 Icon(
-                                    imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                    imageVector = Icons.Rounded.Share,
                                     contentDescription = "Buka ${account.label}",
                                     tint = Color.White,
                                     modifier = Modifier.size(16.dp)

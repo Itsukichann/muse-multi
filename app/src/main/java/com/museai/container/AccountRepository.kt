@@ -1,6 +1,8 @@
 package com.museai.container
 
 import android.content.Context
+import android.os.Handler
+import android.os.Looper
 import com.museai.container.ui.AccentPreset
 import com.museai.container.ui.AccountStatus
 import com.museai.container.ui.DailyActivityPoint
@@ -16,6 +18,18 @@ import java.util.UUID
 
 class AccountRepository(context: Context) {
     private val prefs = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+    private val saveHandler = Handler(Looper.getMainLooper())
+    private var pendingAccounts: List<MuseAccount>? = null
+    private var lastSavedAccountsJson: String? = null
+
+    private val pendingSaveRunnable = Runnable {
+        val pending = synchronized(this) {
+            pendingAccounts.also { pendingAccounts = null }
+        }
+        if (pending != null) {
+            saveAccounts(pending)
+        }
+    }
 
     fun loadAccounts(): List<MuseAccount> {
         if (!prefs.contains(KEY_ACCOUNTS)) {
@@ -93,7 +107,29 @@ class AccountRepository(context: Context) {
         }.getOrDefault(emptyList())
     }
 
+    fun saveAccountsDebounced(accounts: List<MuseAccount>) {
+        synchronized(this) {
+            pendingAccounts = accounts
+        }
+        saveHandler.removeCallbacks(pendingSaveRunnable)
+        saveHandler.postDelayed(pendingSaveRunnable, SAVE_DEBOUNCE_MS)
+    }
+
+    fun flushPendingSave() {
+        saveHandler.removeCallbacks(pendingSaveRunnable)
+        val pending = synchronized(this) {
+            pendingAccounts.also { pendingAccounts = null }
+        }
+        if (pending != null) {
+            saveAccounts(pending)
+        }
+    }
+
     fun saveAccounts(accounts: List<MuseAccount>) {
+        saveHandler.removeCallbacks(pendingSaveRunnable)
+        synchronized(this) {
+            pendingAccounts = null
+        }
         val array = JSONArray()
         accounts.forEach { account ->
             array.put(
@@ -144,7 +180,13 @@ class AccountRepository(context: Context) {
                 }
             )
         }
-        prefs.edit().putString(KEY_ACCOUNTS, array.toString()).apply()
+        val json = array.toString()
+        if (json == (lastSavedAccountsJson ?: prefs.getString(KEY_ACCOUNTS, null))) {
+            lastSavedAccountsJson = json
+            return
+        }
+        lastSavedAccountsJson = json
+        prefs.edit().putString(KEY_ACCOUNTS, json).apply()
     }
 
     fun recordDailyOpen() {
@@ -230,5 +272,6 @@ class AccountRepository(context: Context) {
         private const val PREFS_NAME = "muse_multi_accounts"
         private const val KEY_ACCOUNTS = "accounts_json"
         private const val KEY_DAILY_OPENS = "daily_opens_json"
+        private const val SAVE_DEBOUNCE_MS = 1000L
     }
 }

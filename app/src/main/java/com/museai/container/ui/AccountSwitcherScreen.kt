@@ -1,4 +1,15 @@
 package com.museai.container.ui
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.DateRange
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Edit
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.MoreVert
+import androidx.compose.material.icons.rounded.Person
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -33,18 +44,6 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.automirrored.rounded.OpenInNew
-import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.DeleteOutline
-import androidx.compose.material.icons.rounded.Edit
-import androidx.compose.material.icons.rounded.Group
-import androidx.compose.material.icons.rounded.Hub
-import androidx.compose.material.icons.rounded.Memory
-import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.QueryStats
-import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Schedule
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -388,13 +387,13 @@ private fun MobileFloatingNavDock(
             HomeTab.entries.forEach { tab ->
                 val selected = tab == selectedTab
                 val (icon, badgeText) = when (tab) {
-                    HomeTab.ACCOUNTS -> Icons.Rounded.Group to "$accountsCount"
-                    HomeTab.MONITOR -> Icons.Rounded.QueryStats to when (museOnline) {
+                    HomeTab.ACCOUNTS -> Icons.Rounded.Person to "$accountsCount"
+                    HomeTab.MONITOR -> Icons.Rounded.Info to when (museOnline) {
                         true -> "OK"
                         false -> "!"
                         null -> null
                     }
-                    HomeTab.SESSIONS -> Icons.Rounded.Memory to if (warmCount > 0) "$warmCount" else null
+                    HomeTab.SESSIONS -> Icons.Rounded.Settings to if (warmCount > 0) "$warmCount" else null
                 }
 
                 MobileNavDockItem(
@@ -576,7 +575,7 @@ internal fun MonitorHeaderBlock(
                     ) {
                         Box(contentAlignment = Alignment.Center) {
                             Icon(
-                                imageVector = Icons.Rounded.Hub,
+                                imageVector = Icons.Rounded.Share,
                                 contentDescription = null,
                                 tint = MuseColors.Teal,
                                 modifier = Modifier.size(24.dp)
@@ -898,7 +897,7 @@ private fun AccountProfileCard(
                             text = { Text("Hapus Akun", color = MuseColors.DangerRed) },
                             leadingIcon = {
                                 Icon(
-                                    imageVector = Icons.Rounded.DeleteOutline,
+                                    imageVector = Icons.Rounded.Delete,
                                     contentDescription = null,
                                     tint = MuseColors.DangerRed
                                 )
@@ -956,7 +955,7 @@ private fun AccountProfileCard(
                                 horizontalArrangement = Arrangement.spacedBy(3.dp)
                             ) {
                                 Icon(
-                                    imageVector = Icons.Rounded.Schedule,
+                                    imageVector = Icons.Rounded.DateRange,
                                     contentDescription = null,
                                     tint = MuseColors.TextMuted,
                                     modifier = Modifier.size(13.dp)
@@ -1003,7 +1002,7 @@ private fun AccountProfileCard(
                                 maxLines = 1
                             )
                             Icon(
-                                imageVector = Icons.AutoMirrored.Rounded.OpenInNew,
+                                imageVector = Icons.Rounded.Share,
                                 contentDescription = "Buka ${account.label}",
                                 tint = if (isWarmInRam) MuseColors.Ink else Color.White,
                                 modifier = Modifier.size(15.dp)
