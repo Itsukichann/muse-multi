@@ -314,7 +314,6 @@ class MuseWebViewManager {
                     super.onReceivedError(view, request, error)
                     if (request?.isForMainFrame != true) return
                     val code = error?.errorCode
-                    if (code == WebViewClient.ERROR_ABORTED) return
                     val failingUrl = request.url?.toString()
                     if (failingUrl.isNullOrBlank() || failingUrl == "about:blank") return
                     pageErrorCallbacks[account.id]?.invoke(
@@ -589,7 +588,7 @@ class MuseWebViewManager {
 
     private fun uniqueFileName(rawName: String, mimeType: String?): String {
         val cleaned = rawName.substringAfterLast('/').substringAfterLast('\\')
-            .replace(Regex("[\\u0000-\\u001F<>:\"\/\\\\|?*]"), "_")
+            .filter { it.code >= 0x20 && it !in "<>:\"/\\|?*" }
             .trim()
             .ifBlank { "muse-download" }
         val dot = cleaned.lastIndexOf('.')
